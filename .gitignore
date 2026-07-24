@@ -1,0 +1,8 @@
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# Reproduction outputs and temporary paper inspection files.
+data/
+tmp/
+

@@ -1,22 +1,19 @@
+import argparse
 import os
+import pathlib
+import pickle
+import random
+
+import numpy as np
+import polars
 import torch
 import torch.nn as nn
-import numpy as np
-import random
-import pandas as pd
 from tqdm import tqdm
-from torch.utils.data import DataLoader, WeightedRandomSampler, Dataset
+from torch.utils.data import DataLoader
 from mylab.utils import setup_seed, EarlyStopAndSave
-from mylab.trainer import train, evaluate
-from mylab.loss import focal_loss
+from mylab.trainer import train
 from mylab.data import get_train_test_data
-import pickle
-import torchcde
 import torchmetrics
-import torchvision
-import json
-from sklearn import metrics
-from mylab.lr_scheduler import CyclicLRWithRestarts
 from mylab.utils import LossFigure
 np.set_printoptions(threshold=4096)
 torch.backends.cudnn.benchmark = True
@@ -53,17 +50,20 @@ all_col = base_domain + self_info_domain + dex_price_domain + exchange_rate_doma
 
 class args:
     def __init__(self):
-        self.device = 'cuda:2'
+        self.device = 'cuda:0'
         self.early_stop = True
-        self.save_path = 'model_log'
-        self.data_root_dir = '../..'
-        self.result_root_dir = 'result'
+        self.save_path = 'data/official_reproduction/model_log'
+        self.data_root_dir = 'data/official_reproduction'
+        self.result_root_dir = 'data/official_reproduction/result'
         self.data_to_cuda = False
-        self.figure_path = 'loss_fig'
+        self.figure_path = 'data/official_reproduction/loss_fig'
         self.loss_figure = LossFigure(self.figure_path)
         self.now_figure_path = None
         
         self.batch_size = 256
+        self.num_workers = 0
+        self.pin_memory = False
+        self.use_sparse_loader = False
         self.epochs = 1000
         self.lr = 3e-3
         self.seed = 42
@@ -258,7 +258,8 @@ class args:
 args = args()
 
 def get_output_file_name():
-    all_name = [i[:-5] for i in os.listdir('result')]
+    os.makedirs(args.result_root_dir, exist_ok=True)
+    all_name = [i[:-5] for i in os.listdir(args.result_root_dir)]
     count = 1
     while 1:
         if str(count) in all_name:
@@ -268,32 +269,17 @@ def get_output_file_name():
     return f'{count}'
 
 def update_result_table(modelname, result):
-    if os.path.exists(args.result_table_dir):
-        result_table = pd.read_csv(args.result_table_dir)
-    else:
-        result_table = pd.DataFrame(columns=['model', 
-                                             'batchsize', 
-                                             'epochs', 
-                                             'lr', 
-                                             'seed',  
-                                             'weight_decay', 
-                                             'num_layers',
-                                             'use_sim_rate',
-                                             'drop_max_len',
-                                             'dataname', 
-                                             'y_mode',
-                                             'figure_path'] + sorted(list(result.keys())))
-    result_table.loc[len(result_table)] = {
-        'model': modelname, 
-        'batchsize': args.batch_size, 
-        'epochs': args.epochs, 
-        'lr': args.lr, 
-        'seed': args.seed, 
-        'weight_decay': args.weight_decay, 
+    result_row = {
+        'model': modelname,
+        'batchsize': args.batch_size,
+        'epochs': args.epochs,
+        'lr': args.lr,
+        'seed': args.seed,
+        'weight_decay': args.weight_decay,
         'num_layers': args.num_layers,
         'use_sim_rate': args.use_sim_rate,
         'drop_max_len': args.drop_max_len,
-        'dataname': args.data_name, 
+        'dataname': args.data_name,
         'y_mode': args.data_y_mode,
         'figure_path': args.now_figure_path,
         'val_precision': result['val_precision'],
@@ -304,16 +290,32 @@ def update_result_table(modelname, result):
         'val_prauc': result['val_prauc'],
         'val_loss': result['val_loss'],
     }
-    result_table.to_csv(args.result_table_dir, encoding='utf-8',index=False)
+    if os.path.exists(args.result_table_dir):
+        result_table = polars.read_csv(args.result_table_dir)
+        result_table = polars.concat(
+            [result_table, polars.DataFrame([result_row])],
+            how="diagonal_relaxed",
+        )
+    else:
+        result_table = polars.DataFrame([result_row])
+    pathlib.Path(args.result_table_dir).parent.mkdir(
+        parents=True,
+        exist_ok=True,
+    )
+    result_table.write_csv(args.result_table_dir)
 
 def get_data_from_origin():
-    
+    data_root_dir = pathlib.Path(args.data_root_dir)
+
     # get main data
     data_name = args.data_name
-    with open(f'{args.data_root_dir}/data/{data_name}.dat', 'rb') as f:
+    with open(data_root_dir / f'{data_name}.dat', 'rb') as f:
         user_data = pickle.load(f)
 
-    with open(f'{args.data_root_dir}/data/{args.market_info_data_name}.dat', 'rb') as f:
+    with open(
+        data_root_dir / f'{args.market_info_data_name}.dat',
+        'rb',
+    ) as f:
         market_info = pickle.load(f)
     market_info_array = np.stack(list(market_info.values()))
     market_info_mean = np.mean(market_info_array, axis = 0)
@@ -327,7 +329,9 @@ def get_data_from_origin():
         market_info[i] = (market_info[i][market_info_non_zero_index] - market_info_mean) / market_info_std
             
     # get mean and std
-    if not os.path.exists(f'{args.data_root_dir}/data/mean.npy'):
+    mean_path = data_root_dir / "mean.npy"
+    std_path = data_root_dir / "std.npy"
+    if not mean_path.exists():
         mean = None
         num = None
         for i in tqdm(user_data):
@@ -362,13 +366,13 @@ def get_data_from_origin():
                     raise ValueError()
         std = std / num
         std = np.sqrt(std)
-        with open(f'{args.data_root_dir}/data/mean.npy', 'wb') as f:
+        with open(mean_path, 'wb') as f:
             pickle.dump(mean, f)
-        with open(f'{args.data_root_dir}/data/std.npy', 'wb') as f:
+        with open(std_path, 'wb') as f:
             pickle.dump(std, f)
-    with open(f'{args.data_root_dir}/data/mean.npy', 'rb') as f:
+    with open(mean_path, 'rb') as f:
         mean = pickle.load(f)
-    with open(f'{args.data_root_dir}/data/std.npy', 'rb') as f:
+    with open(std_path, 'rb') as f:
         std = pickle.load(f)
         
     std_zeros_index = list(np.where(std==0)[0])
@@ -390,7 +394,38 @@ def get_data_from_origin():
     setup_seed(1)
     args.mean = mean
 
-    train_sutd, val_sutd, test_sutd, std_zeros_index = get_train_test_data(user_data, mean, std, start_time, end_time, args, market_info)
+    if args.use_sparse_loader:
+        import mylab.sparse_data
+
+        (
+            train_sutd,
+            val_sutd,
+            test_sutd,
+            std_zeros_index,
+        ) = mylab.sparse_data.get_train_test_data_sparse(
+            user_data,
+            mean,
+            std,
+            start_time,
+            end_time,
+            args,
+            market_info,
+        )
+    else:
+        (
+            train_sutd,
+            val_sutd,
+            test_sutd,
+            std_zeros_index,
+        ) = get_train_test_data(
+            user_data,
+            mean,
+            std,
+            start_time,
+            end_time,
+            args,
+            market_info,
+        )
     
     args.std_zeros_index = std_zeros_index
     
@@ -401,9 +436,9 @@ def get_data_from_origin():
     else:
         from mylab.baseline import CollateFunc
         
-    train_dataloader = DataLoader(train_sutd, batch_size = args.batch_size, shuffle = True, collate_fn=CollateFunc(args), num_workers = 4)
-    val_dataloader = DataLoader(val_sutd, batch_size = args.batch_size, shuffle = True, collate_fn=CollateFunc(args), num_workers = 4)
-    test_dataloader = DataLoader(test_sutd, batch_size = args.batch_size, shuffle = False, collate_fn=CollateFunc(args), num_workers = 4)
+    train_dataloader = DataLoader(train_sutd, batch_size = args.batch_size, shuffle = True, collate_fn=CollateFunc(args), num_workers = args.num_workers, pin_memory = args.pin_memory)
+    val_dataloader = DataLoader(val_sutd, batch_size = args.batch_size, shuffle = True, collate_fn=CollateFunc(args), num_workers = args.num_workers, pin_memory = args.pin_memory)
+    test_dataloader = DataLoader(test_sutd, batch_size = args.batch_size, shuffle = False, collate_fn=CollateFunc(args), num_workers = args.num_workers, pin_memory = args.pin_memory)
 
     return train_dataloader, val_dataloader, test_dataloader
 
@@ -622,24 +657,51 @@ def train_model(modelname, debug = False, print_alpha = False):
         update_result_table(modelname, result)
         return result
 
+def parse_cli_args():
+    parser = argparse.ArgumentParser()
+    parser.add_argument(
+        "--data-root-dir",
+        type=pathlib.Path,
+        default=pathlib.Path("data/official_reproduction"),
+    )
+    parser.add_argument("--device", default="cuda:0")
+    parser.add_argument("--epochs", type=int, default=1000)
+    parser.add_argument("--batch-size", type=int, default=256)
+    parser.add_argument("--num-workers", type=int, default=0)
+    parser.add_argument("--pin-memory", action="store_true")
+    parser.add_argument("--sparse-loader", action="store_true")
+    parser.add_argument("--keep-all-users", action="store_true")
+    parser.add_argument("--debug", action="store_true")
+    return parser.parse_args()
+
+
 if __name__ == '__main__':
-    '''
+    cli_args = parse_cli_args()
+    if cli_args.device.startswith("cuda") and not torch.cuda.is_available():
+        raise RuntimeError(
+            f"CUDA device requested but unavailable: {cli_args.device}"
+        )
+    args.data_root_dir = str(cli_args.data_root_dir.resolve())
+    args.device = cli_args.device
+    args.epochs = cli_args.epochs
+    args.batch_size = cli_args.batch_size
+    args.num_workers = cli_args.num_workers
+    args.pin_memory = cli_args.pin_memory
+    args.use_sparse_loader = cli_args.sparse_loader
+    if cli_args.keep_all_users:
+        args.use_drop_data = False
+    args.save_path = str(cli_args.data_root_dir / "model_log")
+    args.result_root_dir = str(cli_args.data_root_dir / "result")
+    args.figure_path = str(cli_args.data_root_dir / "loss_fig")
+    args.loss_figure = LossFigure(args.figure_path)
     args.use_market_mixing = True
     args.use_user_mixing = True
     args.use_time_mixing = True
     args.use_interp = True
     args.model = 'cryptomixer'
-    for args.data_y_mode in ['trx_vol']:
-        train_model('cryptomixer')'''
-
-    args.use_market_mixing = True
-    args.use_user_mixing = True
-    args.use_time_mixing = True
-    args.use_interp = False
-    args.model = 'cryptomixer'
-    for args.data_y_mode in ['trx_vol']:
-        train_model('cryptomixer')
-
-    args.loss_figure.draw_all()
+    args.data_y_mode = 'trx_or_not'
+    train_model('cryptomixer', debug=cli_args.debug)
+    if not cli_args.debug:
+        args.loss_figure.draw_all()
 
 

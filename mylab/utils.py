@@ -2,14 +2,8 @@ import torch
 import numpy as np
 import random
 import os
-import pandas as pd
-from concurrent.futures import ThreadPoolExecutor, as_completed, wait
 from tqdm import tqdm
-from itertools import chain
-import matplotlib
 import matplotlib.pyplot as plt
-import pyecharts.options as opts
-from pyecharts.charts import Line
 
 
 def setup_seed(seed):
@@ -23,42 +17,37 @@ def count_parameters(model):
     return sum(p.numel() for p in model.parameters() if p.requires_grad)
 
 
-def find_html_file_name(path):
+def find_plot_file_name(path):
+    os.makedirs(path, exist_ok=True)
     try:
-        now_num = max([int(i[:-5]) for i in os.listdir(path) if i[0] != '.'])
+        now_num = max(
+            int(os.path.splitext(i)[0])
+            for i in os.listdir(path)
+            if i[0] != "." and os.path.splitext(i)[0].isdigit()
+        )
         now_num = now_num + 1
     except:
         now_num = 1
-    return str(now_num) + '.html'
+    return str(now_num) + ".png"
 
 def drawline_save(y_list, path, file_name, model_name_list):
     colors = ['black', 'red', 'orange', 'green', 'blue', 'purple', 'deeppink', 'yellow', 'gold', 'steelblue', 'stategrey']
-    line=(Line(init_opts=opts.InitOpts(width='720px', height='400px', bg_color='white')))
-    line.add_xaxis(xaxis_data=[i for i in range(max([len(j) for j in y_list]))])
-    count = 0
-    for y in y_list:
-    
-        line.add_yaxis(series_name=model_name_list[count],y_axis=y,symbol="circle",
-                is_symbol_show=True,is_smooth=False,
-                itemstyle_opts={"color": colors[count]},symbol_size=5)
-        #plt.plot(x_list, y, marker='*', color='b', label='y2-data')
-        count += 1
-    
-    line.set_series_opts(
-            label_opts=opts.LabelOpts(is_show=False),
+    os.makedirs(path, exist_ok=True)
+    figure, axis = plt.subplots(figsize=(7.2, 4.0))
+    for count, y in enumerate(y_list):
+        axis.plot(
+            range(len(y)),
+            y,
+            color=colors[count % len(colors)],
+            label=model_name_list[count],
         )
-    line.set_global_opts(title_opts=opts.TitleOpts(title="loss收敛图"),
-                         xaxis_opts=opts.AxisOpts(name="epochs",name_rotate=0,
-                                name_textstyle_opts={"color": "black","fontSize":15},
-                                axislabel_opts={"rotate":0,"color":"blue","fontSize":12},
-                                is_show = True,is_inverse = False, 
-                                name_location = 'center',name_gap = 45),
-                         yaxis_opts=opts.AxisOpts(name="loss", 
-                                name_textstyle_opts={"color": "black","fontSize":15},
-                                axislabel_opts={"rotate": 0,"color":"blue","fontSize":12},
-                                is_show = True, name_location = 'center',name_gap = 35, split_number = 6))
-    
-    line.render(path + '/' + file_name)
+    axis.set_xlabel("epochs")
+    axis.set_ylabel("loss")
+    axis.set_title("loss convergence")
+    axis.legend()
+    figure.tight_layout()
+    figure.savefig(os.path.join(path, file_name), dpi=150)
+    plt.close(figure)
 
 class LossFigure:
     def __init__(self, path):
@@ -79,12 +68,12 @@ class LossFigure:
     def draw_model(self, model_name = None):
         if model_name is None:
             model_name = self.now_model
-        file_name = find_html_file_name(self.path)
+        file_name = find_plot_file_name(self.path)
         drawline_save([self.model_loss[model_name]], self.path, file_name, [model_name])
         return self.path + '/' + file_name
 
     def draw_all(self):
-        file_name = find_html_file_name(self.path)
+        file_name = find_plot_file_name(self.path)
         model_name_list = list(self.model_loss.keys())
         y_list = [self.model_loss[i] for i in model_name_list]
         drawline_save(y_list, self.path, file_name, model_name_list)

@@ -1,4 +1,3 @@
-import pandas as pd
 import pickle
 from torch.utils.data import Dataset
 import numpy as np
@@ -8,7 +7,6 @@ import torch
 import torch.nn as nn
 from torch.utils.data.distributed import DistributedSampler
 from torch.utils.data.sampler import RandomSampler
-import torchcde
 import random
 import copy
 
@@ -264,13 +262,22 @@ class IrregularUserTransactionData(Dataset):
         max_ = np.max(trx_array, axis = 0).astype('float64')
 
         self.std = std
+        varying_feature_mask = std[1:] != 0
         
         for index, i in enumerate(tqdm(self.all_data_array)):
-            self.all_data_array[index, :, 1:-2] = (i[:, 1:-2] - mean[1:]) / std[1:]
+            feature_values = self.all_data_array[index, :, 1:-2]
+            feature_values[:, varying_feature_mask] = (
+                feature_values[:, varying_feature_mask]
+                - mean[1:][varying_feature_mask]
+            ) / std[1:][varying_feature_mask]
             self.all_data_array[index, :, 0] = (i[:, 0] - min_[0]) / (max_[0] - min_[0])
             
         for index, (xn_array, delta_t_xn) in enumerate(tqdm(self.no_trx_xn_list)):
-            xn_array[1:] = (xn_array[1:] - mean[1:]) / std[1:]
+            xn_features = xn_array[1:]
+            xn_features[varying_feature_mask] = (
+                xn_features[varying_feature_mask]
+                - mean[1:][varying_feature_mask]
+            ) / std[1:][varying_feature_mask]
             xn_array[0] = (xn_array[0] - min_[0]) / (max_[0] - min_[0])
             self.no_trx_xn_list[index] = [xn_array, delta_t_xn]
             
@@ -503,4 +510,3 @@ def get_train_test_data(user_data, mean, std, start_time, end_time, args, market
                                                      index2hash = index2hash),
                     list(np.where(std==0)[0])] 
 
-    
