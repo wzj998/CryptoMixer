@@ -5,7 +5,23 @@ import numpy as np
 import time
 
 
-def evaluate(model, dataloader, args, loss_fn, metrics = {}, data_already_to_cuda = False, multi_class = False):
+def _metric_inputs(pred, label, metrics):
+    target = torch.argmax(label, dim=1)
+    binary_metrics = bool(metrics) and all(
+        metric.__class__.__name__.startswith("Binary")
+        for metric in metrics.values()
+    )
+    if binary_metrics:
+        if pred.ndim != 2 or pred.shape[1] != 2:
+            raise ValueError(
+                "binary metrics require model output shaped [batch, 2]"
+            )
+        return torch.softmax(pred, dim=1)[:, 1], target
+    return pred, target
+
+
+def evaluate(model, dataloader, args, loss_fn, metrics = None, data_already_to_cuda = False, multi_class = False):
+    metrics = metrics or {}
     
     device = torch.device(args.device)
     model.to(device)
@@ -18,7 +34,10 @@ def evaluate(model, dataloader, args, loss_fn, metrics = {}, data_already_to_cud
         dataloader.sampler.set_epoch(0)
         
     with torch.no_grad():    
-        with tqdm(total = len(dataloader)) as _tqdm:
+        with tqdm(
+            total=len(dataloader),
+            disable=getattr(args, "disable_progress", False),
+        ) as _tqdm:
             _tqdm.set_description('evaluate: ')  # 设置前缀 一般为epoch的信息
 
             [i.reset() for i in metrics.values()]
@@ -58,8 +77,11 @@ def evaluate(model, dataloader, args, loss_fn, metrics = {}, data_already_to_cud
     pred = torch.cat(pred, dim = 0)
     label = torch.cat(label, dim = 0)
     loss = loss_fn(pred, label.float())
+    metric_pred, metric_target = _metric_inputs(pred, label, metrics)
     for i in metrics.items():
-        result_metrics['val_' + i[0]] = '{:.6f}'.format(i[1](pred, torch.argmax(label, dim = 1)))
+        result_metrics['val_' + i[0]] = '{:.6f}'.format(
+            i[1](metric_pred, metric_target)
+        )
     result_metrics['val_loss'] = '{:.6f}'.format(loss.detach().cpu().numpy())
     print(pred.shape)
     print(label.shape)
@@ -72,15 +94,15 @@ def train(model, dataloader, opt, loss_fn, args,
           test_dataloader = None,
           lr_s = None, 
           early_stop_s = None,
-          metrics = {},
+          metrics = None,
           max_iter_for_debug = 20,
           debug = False,
           data_already_to_cuda = False,
           multi_class = False,
           loss_figure = None,
           print_alpha = False,
-         ):
-    
+          ):
+    metrics = metrics or {}
     setup_seed(args.seed)
     device = torch.device(args.device)
     model.to(device)
@@ -96,16 +118,23 @@ def train(model, dataloader, opt, loss_fn, args,
         model.print_alpha()
         model.print_attn_weight()
         
-    with torch.autograd.set_detect_anomaly(True):
+    last_epoch = -1
+    with torch.autograd.set_detect_anomaly(
+        getattr(args, "detect_anomaly", False)
+    ):
     
         for epoch in range(args.epochs):
+            last_epoch = epoch
             
             opt.zero_grad()
             model.train()
             if args.distribute:
                 dataloader.sampler.set_epoch(epoch)
                 
-            with tqdm(total = len(dataloader)) as _tqdm:
+            with tqdm(
+                total=len(dataloader),
+                disable=getattr(args, "disable_progress", False),
+            ) as _tqdm:
                 _tqdm.set_description('epoch train: {}/{}'.format(epoch + 1, args.epochs))  # 设置前缀 一般为epoch的信息
                 
                 [i.reset() for i in metrics.values()]
@@ -144,13 +173,9 @@ def train(model, dataloader, opt, loss_fn, args,
                     opt.step()
                     opt.zero_grad()
                         
-                    [i.update(y_pred, torch.argmax(y_class.int(), dim = 1)) for i in metrics.values()]
-    
-                    result_metrics = {}
-                    for i in metrics.items():
-                        result_metrics[i[0]] = '{:.6f}'.format(i[1].compute())
                     cum_loss += loss.item()
                     cum_num += 1
+                    result_metrics = {}
                     result_metrics['loss'] = cum_loss / cum_num
                     _tqdm.set_postfix(**result_metrics)
                     _tqdm.update(1)
@@ -195,6 +220,11 @@ def train(model, dataloader, opt, loss_fn, args,
     if not debug:
         print('start test')
         result_metrics = evaluate(model, test_dataloader, args, loss_fn, metrics = metrics, data_already_to_cuda = data_already_to_cuda, multi_class = multi_class)
+        result_metrics["epochs_completed"] = last_epoch + 1
+        if early_stop_s is not None:
+            result_metrics["best_epoch"] = (
+                early_stop_s.early_best_epoch + 1
+            )
         print(result_metrics)
         return result_metrics
     
@@ -238,8 +268,7 @@ def test_infer_time(model, dataloader, args):
             torch.cuda.synchronize() # 等待GPU任务完成
             curr_time = starter.elapsed_time(ender) # 从 starter 到 ender 之间用时,单位为毫秒
             timings[rep] = curr_time
-    
+
     avg = timings.sum()/repetitions
-        
+
     return avg
-    

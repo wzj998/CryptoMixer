@@ -5,6 +5,7 @@ import pickle
 import random
 
 import numpy as np
+import orjson
 import polars
 import torch
 import torch.nn as nn
@@ -66,7 +67,9 @@ class args:
         self.use_sparse_loader = False
         self.epochs = 1000
         self.lr = 3e-3
-        self.seed = 42
+        self.seed = 1
+        self.detect_anomaly = False
+        self.disable_progress = False
         self.weight_decay = 1e-3
         
         self.classify = True
@@ -436,9 +439,13 @@ def get_data_from_origin():
     else:
         from mylab.baseline import CollateFunc
         
-    train_dataloader = DataLoader(train_sutd, batch_size = args.batch_size, shuffle = True, collate_fn=CollateFunc(args), num_workers = args.num_workers, pin_memory = args.pin_memory)
-    val_dataloader = DataLoader(val_sutd, batch_size = args.batch_size, shuffle = True, collate_fn=CollateFunc(args), num_workers = args.num_workers, pin_memory = args.pin_memory)
-    test_dataloader = DataLoader(test_sutd, batch_size = args.batch_size, shuffle = False, collate_fn=CollateFunc(args), num_workers = args.num_workers, pin_memory = args.pin_memory)
+    train_dataloader = DataLoader(train_sutd, batch_size = args.batch_size, shuffle = True, collate_fn=CollateFunc(args), num_workers = args.num_workers, pin_memory = args.pin_memory, persistent_workers = args.num_workers > 0)
+    # A sparse batch can exceed 450 MiB at the paper's batch size. Keeping
+    # separate validation/test worker pools alive alongside the training
+    # workers multiplies that allocation on Windows, so evaluation is
+    # intentionally collated in the parent process.
+    val_dataloader = DataLoader(val_sutd, batch_size = args.batch_size, shuffle = True, collate_fn=CollateFunc(args), num_workers = 0, pin_memory = args.pin_memory)
+    test_dataloader = DataLoader(test_sutd, batch_size = args.batch_size, shuffle = False, collate_fn=CollateFunc(args), num_workers = 0, pin_memory = args.pin_memory)
 
     return train_dataloader, val_dataloader, test_dataloader
 
@@ -607,12 +614,12 @@ def get_model():
     if args.data_y_mode in ['trx_direction', 'trx_or_not']:
         loss_fn = nn.CrossEntropyLoss()
         metrics = {
-            'precision': torchmetrics.classification.MulticlassPrecision(2, average='macro').to(args.device),
-            'recall': torchmetrics.classification.MulticlassRecall(2, average='macro').to(args.device),
-            'f1Score': torchmetrics.classification.MulticlassF1Score(2, average='macro').to(args.device),
-            'roauc': torchmetrics.classification.MulticlassAUROC(2, average='macro').to(args.device),
-            'prauc': torchmetrics.classification.MulticlassAveragePrecision(2, average='macro').to(args.device),
-            'acc': torchmetrics.classification.MulticlassAccuracy(2, average='macro').to(args.device),
+            'precision': torchmetrics.classification.BinaryPrecision().to(args.device),
+            'recall': torchmetrics.classification.BinaryRecall().to(args.device),
+            'f1Score': torchmetrics.classification.BinaryF1Score().to(args.device),
+            'roauc': torchmetrics.classification.BinaryAUROC().to(args.device),
+            'prauc': torchmetrics.classification.BinaryAveragePrecision().to(args.device),
+            'acc': torchmetrics.classification.BinaryAccuracy().to(args.device),
         }
     elif args.data_y_mode == 'both':
         loss_fn = nn.CrossEntropyLoss()
@@ -665,12 +672,15 @@ def parse_cli_args():
         default=pathlib.Path("data/official_reproduction"),
     )
     parser.add_argument("--device", default="cuda:0")
+    parser.add_argument("--seed", type=int, default=1)
     parser.add_argument("--epochs", type=int, default=1000)
     parser.add_argument("--batch-size", type=int, default=256)
     parser.add_argument("--num-workers", type=int, default=0)
     parser.add_argument("--pin-memory", action="store_true")
     parser.add_argument("--sparse-loader", action="store_true")
     parser.add_argument("--keep-all-users", action="store_true")
+    parser.add_argument("--detect-anomaly", action="store_true")
+    parser.add_argument("--no-progress", action="store_true")
     parser.add_argument("--debug", action="store_true")
     return parser.parse_args()
 
@@ -683,16 +693,23 @@ if __name__ == '__main__':
         )
     args.data_root_dir = str(cli_args.data_root_dir.resolve())
     args.device = cli_args.device
+    args.seed = cli_args.seed
     args.epochs = cli_args.epochs
     args.batch_size = cli_args.batch_size
     args.num_workers = cli_args.num_workers
     args.pin_memory = cli_args.pin_memory
     args.use_sparse_loader = cli_args.sparse_loader
+    args.detect_anomaly = cli_args.detect_anomaly
+    args.disable_progress = cli_args.no_progress
     if cli_args.keep_all_users:
         args.use_drop_data = False
-    args.save_path = str(cli_args.data_root_dir / "model_log")
+    args.save_path = str(
+        cli_args.data_root_dir / "model_log" / f"seed_{args.seed}"
+    )
     args.result_root_dir = str(cli_args.data_root_dir / "result")
-    args.figure_path = str(cli_args.data_root_dir / "loss_fig")
+    args.figure_path = str(
+        cli_args.data_root_dir / "loss_fig" / f"seed_{args.seed}"
+    )
     args.loss_figure = LossFigure(args.figure_path)
     args.use_market_mixing = True
     args.use_user_mixing = True
@@ -700,8 +717,32 @@ if __name__ == '__main__':
     args.use_interp = True
     args.model = 'cryptomixer'
     args.data_y_mode = 'trx_or_not'
-    train_model('cryptomixer', debug=cli_args.debug)
+    run_name = f"cryptomixer_seed_{args.seed}"
+    result = train_model(run_name, debug=cli_args.debug)
     if not cli_args.debug:
         args.loss_figure.draw_all()
+        summary = {
+            "run_name": run_name,
+            "data_root": args.data_root_dir,
+            "seed": args.seed,
+            "batch_size": args.batch_size,
+            "learning_rate": args.lr,
+            "sequence_length": args.seq_len,
+            "hidden_dimension": args.hidden_dim,
+            "early_stop_patience": 20,
+            "sparse_loader": args.use_sparse_loader,
+            "keep_all_users": not args.use_drop_data,
+            "result": result,
+        }
+        summary_path = (
+            pathlib.Path(args.result_root_dir)
+            / f"paper_seed_{args.seed}.json"
+        )
+        summary_path.parent.mkdir(parents=True, exist_ok=True)
+        temporary_path = summary_path.with_suffix(".json.tmp")
+        temporary_path.write_bytes(
+            orjson.dumps(summary, option=orjson.OPT_INDENT_2)
+        )
+        temporary_path.replace(summary_path)
 
 

@@ -130,7 +130,11 @@ class EarlyStopAndSave:
             else:
                 path += f'/{self.early_best_epoch}.h5'
 
-        state_dict = torch.load(path)
+        state_dict = torch.load(
+            path,
+            map_location=next(self.model.parameters()).device,
+            weights_only=True,
+        )
         self.model.load_state_dict(state_dict)
         print(f'restore from {self.early_best_epoch} epoch')
 

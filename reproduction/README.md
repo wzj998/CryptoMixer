@@ -51,7 +51,14 @@ python train_cryptomixer.py --data-root-dir data/official_smoke --device cuda:0 
 python -m reproduction.verify_sparse_equivalence
 python -m reproduction.benchmark_sparse_training --batch-size 128 --batches 100 --pin-memory
 python train_cryptomixer.py --data-root-dir data/official_reproduction --device cuda:0 --batch-size 128 --num-workers 0 --pin-memory --sparse-loader --keep-all-users
+python -m reproduction.run_paper_seeds --seeds 1 2 3 --num-workers 2
 ```
+
+The three-seed runner is resumable. Each completed seed writes
+`data/official_reproduction/result/paper_seed_<seed>.json`; after all three
+finish it writes `paper_aggregate.json` with the mean and standard deviation
+of positive-class AUROC, precision, recall, and F1. Per-seed console logs are
+kept under `data/official_reproduction/logs/`.
 
 The local BigQuery staging table has a seven-day expiration. The lossless
 local Swap Parquet files are already present and are sufficient for every
