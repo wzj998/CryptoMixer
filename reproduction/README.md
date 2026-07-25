@@ -115,6 +115,36 @@ On the complete 812-user dataset, a 100-batch CUDA benchmark with batch size
 The benchmark confirms that Python sparse window assembly, not RTX 3060
 compute, is the primary remaining bottleneck.
 
+## Full three-seed training result
+
+The complete paper-configured run finished for seeds 1, 2, and 3. The values
+below are test-set results after restoring the checkpoint with the lowest
+validation loss (the upstream trainer retains the legacy `val_*` result-key
+prefix for its final test evaluation).
+
+| Metric | Public-data reproduction | Paper |
+| --- | ---: | ---: |
+| AUROC | `0.640 ± 0.002` | `0.824 ± 0.015` |
+| Precision | `0.698 ± 0.001` | `0.779 ± 0.026` |
+| Recall | `0.950 ± 0.005` | `0.689 ± 0.020` |
+| F1 | `0.805 ± 0.002` | `0.704 ± 0.022` |
+
+The reported paper performance is therefore **not reproduced**. The higher
+F1 is not evidence of a better model: positive samples make up 67.04% of the
+local test set, so an always-positive classifier already has precision
+`0.670`, recall `1.000`, and F1 `0.803`. CryptoMixer's F1 of `0.805` is only
+about 0.002 higher than that trivial baseline. AUROC is the more informative
+result here: `0.640` is above random ranking but 0.184 below the paper.
+
+The three runs stopped after 29, 42, and 59 epochs, with best checkpoints at
+epochs 9, 22, and 39 respectively. The most likely source of the performance
+gap is the unpublished preprocessing contract, especially how negative
+candidate blocks are generated. The authors publish only the loader-side 50%
+filter, not the candidate population supplied to that filter. The omitted
+volatility horizons and the unavailable original Ethereum-ETL snapshot add
+further uncertainty. The 121-row raw-data difference alone is too small to
+plausibly explain the 0.184 AUROC gap.
+
 ## Reproduction boundaries
 
 The on-chain records, pool states, strict previous-block alignment, feature
